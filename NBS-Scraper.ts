@@ -37,16 +37,21 @@ async function fetchWithRetry(
   input: Parameters<typeof fetch>[0],
   init?: Parameters<typeof fetch>[1],
 ): Promise<Response> {
+  const method = (
+    init?.method ?? (input instanceof Request ? input.method : "GET")
+  ).toUpperCase();
+  if (method !== "GET" && method !== "HEAD") return fetch(input, init);
+
   const maxAttempts = SUPABASE_FETCH_RETRIES + 1;
   let lastErr: unknown;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      const res = await fetch(input, init);
-      const retryable = res.status === 429 || res.status >= 502;
-      if (!retryable || attempt === maxAttempts) return res;
+      const response = await fetch(input, init);
+      const retryable = [429, 500, 502, 503].includes(response.status);
+      if (!retryable || attempt === maxAttempts) return response;
       console.warn(
-        `[supabase-fetch] HTTP ${res.status} (attempt ${attempt}/${maxAttempts}), retrying...`,
+        `[supabase-fetch] HTTP ${response.status} (attempt ${attempt}/${maxAttempts}), retrying...`,
       );
     } catch (err) {
       lastErr = err;
@@ -77,18 +82,12 @@ const DESCRIPTION_CONCURRENCY =
   Number(process.env.DESCRIPTION_CONCURRENCY) || 4;
 const UPSERT_BATCH_SIZE = 200;
 
-// --- Database (unified BookData + price_history) ----------------------------
-// `source` is what tells the two sites apart inside BookData.
 const SOURCE = "National Bookstore";
-const CURRENCY = "PHP"; // matches priceCurrency in the product page's ld+json
+const CURRENCY = "PHP";
 const BOOKS_TABLE = process.env.SUPABASE_BOOKS_TABLE || "BookData";
-const HISTORY_TABLE = process.env.SUPABASE_HISTORY_TABLE || "price_history";
-const CONFLICT_COLUMN = "href"; // must be backed by a unique constraint on BookData
-const EXISTING_LOOKUP_CHUNK_SIZE = 40; // keeps the .in("href", ...) URL short
-// false: add a price_history row only for new books and when price/stock changes.
-// true: add one every run (set HISTORY_EVERY_RUN=true for a one-off baseline).
-const RECORD_HISTORY_EVERY_RUN = process.env.HISTORY_EVERY_RUN === "true";
-// After a clean run, mark books that disappeared from the site as is_active = false.
+const CONFLICT_COLUMN = "href";
+const EXISTING_LOOKUP_CHUNK_SIZE = 40;
+const MAX_INVALID_PAGE_FRACTION = 0.1;
 const DEACTIVATE_MISSING = process.env.DEACTIVATE_MISSING !== "false";
 const DEACTIVATE_MAX_FRACTION = 0.5;
 
@@ -652,10 +651,6 @@ async function downloadAndStoreImages(
 }
 
 
-// ---------------------------------------------------------------------------
-// Persistence: BookData (one row per product) + price_history (change log)
-// ---------------------------------------------------------------------------
-
 interface BookRow {
   source: string;
   href: string;
@@ -690,14 +685,6 @@ interface ExistingBook {
 interface PlannedBook {
   row: BookRow;
   isNew: boolean;
-  recordHistory: boolean;
-}
-
-interface PriceHistoryRow {
-  book_id: number;
-  price: number;
-  out_of_stock: boolean;
-  recorded_at: string;
 }
 
 function toNumberOrNull(
@@ -748,30 +735,19 @@ function dedupeByHref(products: ScrapedProduct[]): ScrapedProduct[] {
   return [...seen.values()];
 }
 
-/** Looks up the current BookData rows for these hrefs so we can compare prices. */
 async function fetchExistingBooks(
   hrefs: string[],
 ): Promise<Map<string, ExistingBook>> {
   const existing = new Map<string, ExistingBook>();
 
   for (const hrefChunk of chunk(hrefs, EXISTING_LOOKUP_CHUNK_SIZE)) {
-    const data = await withRetry(
-      async () => {
-        const { data, error } = await supabase
-          .from(BOOKS_TABLE)
-          .select(
-            "id, href, isbn, price, previous_price, price_changed_at, out_of_stock, stored_image_url",
-          )
-          .in("href", hrefChunk);
-        if (error) throw new Error(formatSupabaseError(error));
-        return data;
-      },
-      {
-        retries: 2,
-        delayMs: 3000,
-        label: `supabase existing-book lookup (${hrefChunk.length} href(s))`,
-      },
-    );
+    const { data, error } = await supabase
+      .from(BOOKS_TABLE)
+      .select(
+        "id, href, isbn, price, previous_price, price_changed_at, out_of_stock, stored_image_url",
+      )
+      .in("href", hrefChunk);
+    if (error) throw new Error(formatSupabaseError(error));
     for (const row of (data ?? []) as ExistingBook[]) {
       existing.set(row.href, row);
     }
@@ -780,12 +756,6 @@ async function fetchExistingBooks(
   return existing;
 }
 
-/**
- * Turns scraped products into BookData rows, filling every column:
- *  - price / previous_price / price_changed_at are driven by comparing against the stored row
- *  - last_seen_at / updated_at / is_active are refreshed because we just saw the product
- *  - stored_image_url, isbn fall back to the stored value when this run has none
- */
 function planBookRows(
   products: ScrapedProduct[],
   existing: Map<string, ExistingBook>,
@@ -802,9 +772,6 @@ function planBookRows(
       scrapedPrice !== null &&
       prevPrice !== null &&
       Math.abs(scrapedPrice - prevPrice) >= 0.005;
-    const firstPriceSeen = !!prev && prevPrice === null && scrapedPrice !== null;
-    const stockChanged = !!prev && prev.out_of_stock !== p.out_of_stock;
-
     const row: BookRow = {
       source: SOURCE,
       href: p.href,
@@ -830,12 +797,6 @@ function planBookRows(
     return {
       row,
       isNew: !prev,
-      recordHistory:
-        RECORD_HISTORY_EVERY_RUN ||
-        !prev ||
-        priceChanged ||
-        firstPriceSeen ||
-        stockChanged,
     };
   });
 }
@@ -848,21 +809,11 @@ async function upsertBookRows(
 
   for (const [index, batch] of chunk(rows, UPSERT_BATCH_SIZE).entries()) {
     try {
-      const data = await withRetry(
-        async () => {
-          const { data, error } = await supabase
-            .from(BOOKS_TABLE)
-            .upsert(batch, { onConflict: CONFLICT_COLUMN })
-            .select("id, href");
-          if (error) throw new Error(formatSupabaseError(error));
-          return data;
-        },
-        {
-          retries: 2,
-          delayMs: 3000,
-          label: `supabase upsert (${label}, batch ${index + 1})`,
-        },
-      );
+      const { data, error } = await supabase
+        .from(BOOKS_TABLE)
+        .upsert(batch, { onConflict: CONFLICT_COLUMN })
+        .select("id, href");
+      if (error) throw new Error(formatSupabaseError(error));
       for (const row of (data ?? []) as { id: number; href: string }[]) {
         idByHref.set(row.href, row.id);
       }
@@ -876,34 +827,6 @@ async function upsertBookRows(
   return idByHref;
 }
 
-async function insertPriceHistory(rows: PriceHistoryRow[]): Promise<number> {
-  let inserted = 0;
-
-  for (const [index, batch] of chunk(rows, UPSERT_BATCH_SIZE).entries()) {
-    try {
-      await withRetry(
-        async () => {
-          const { error } = await supabase.from(HISTORY_TABLE).insert(batch);
-          if (error) throw new Error(formatSupabaseError(error));
-        },
-        {
-          retries: 2,
-          delayMs: 3000,
-          label: `supabase price_history insert (batch ${index + 1})`,
-        },
-      );
-      inserted += batch.length;
-    } catch (err) {
-      console.error(
-        `[supabase] price_history insert FAILED (batch ${index + 1}, ${batch.length} rows): ${describeError(err)}`,
-      );
-    }
-  }
-
-  return inserted;
-}
-
-/** Saves one page of products. Returns the hrefs that were written to BookData. */
 async function saveProducts(products: ScrapedProduct[]): Promise<Set<string>> {
   const deduped = dedupeByHref(products);
 
@@ -918,8 +841,6 @@ async function saveProducts(products: ScrapedProduct[]): Promise<Set<string>> {
   const existing = await fetchExistingBooks(deduped.map((p) => p.href));
   const planned = planBookRows(deduped, existing, now);
 
-  // New rows and existing rows are upserted separately so every row in a batch
-  // has the same set of keys (inserted_at is only sent for brand-new books).
   const idByHref = new Map<string, number>();
   const newRows = planned.filter((p) => p.isNew).map((p) => p.row);
   const knownRows = planned.filter((p) => !p.isNew).map((p) => p.row);
@@ -935,32 +856,13 @@ async function saveProducts(products: ScrapedProduct[]): Promise<Set<string>> {
     }
   }
 
-  const historyRows: PriceHistoryRow[] = [];
-  for (const { row, recordHistory } of planned) {
-    const bookId = idByHref.get(row.href);
-    if (bookId === undefined || !recordHistory || row.price === null) continue;
-    historyRows.push({
-      book_id: bookId,
-      price: row.price,
-      out_of_stock: row.out_of_stock,
-      recorded_at: now,
-    });
-  }
-  const historyInserted = await insertPriceHistory(historyRows);
-
   console.log(
     `[supabase] ${BOOKS_TABLE}: upserted ${idByHref.size}/${deduped.length} row(s) ` +
-      `(${newRows.length} new, ${knownRows.length} existing); ` +
-      `${HISTORY_TABLE}: ${historyInserted}/${historyRows.length} row(s) added.`,
+      `(${newRows.length} new, ${knownRows.length} existing); history is recorded by the database trigger.`,
   );
   return new Set(idByHref.keys());
 }
 
-/**
- * After a clean, complete run: flag this site's books that were not seen as
- * is_active = false. Skipped when the run had problems, or when it would deactivate
- * more than DEACTIVATE_MAX_FRACTION of the catalogue (a sign the scrape was incomplete).
- */
 async function deactivateUnseenBooks(
   runStartedAt: string,
   seenCount: number,
@@ -1090,7 +992,23 @@ async function processAndPersistPage(
     context,
     freshProducts,
   );
-  const withImages = await downloadAndStoreImages(enriched);
+  const validProducts = enriched.filter(
+    (product) =>
+      product.title.trim() && toNumberOrNull(product.price) !== null,
+  );
+  const invalidRows = enriched.length - validProducts.length;
+  if (invalidRows > enriched.length * MAX_INVALID_PAGE_FRACTION) {
+    console.error(
+      `[validation] page rejected: ${invalidRows}/${enriched.length} products are missing a title or valid price (limit ${MAX_INVALID_PAGE_FRACTION * 100}%).`,
+    );
+    appendProductsToCsv(
+      csvPath,
+      enriched.map((product) => ({ ...product, stored_image_url: "" })),
+    );
+    return { saved: 0, imagesSaved: 0, unsaved: freshProducts.length };
+  }
+
+  const withImages = await downloadAndStoreImages(validProducts);
 
   const toSave = withImages.filter((p) => !failedHrefs.has(p.href));
   if (failedHrefs.size > 0) {
@@ -1104,10 +1022,20 @@ async function processAndPersistPage(
 
   savedHrefs.forEach((h) => seenHrefs.add(h));
 
-  appendProductsToCsv(csvPath, withImages);
+  const storedImageByHref = new Map<string, string | null>();
+  for (const product of withImages) {
+    storedImageByHref.set(product.href, product.stored_image_url);
+  }
+  appendProductsToCsv(
+    csvPath,
+    enriched.map((product) => ({
+      ...product,
+      stored_image_url: storedImageByHref.get(product.href) ?? "",
+    })),
+  );
 
   const imagesSaved = withImages.filter((p) => p.stored_image_url).length;
-  const unsaved = toSave.length - savedHrefs.size;
+  const unsaved = enriched.length - savedHrefs.size;
   return { saved: savedHrefs.size, imagesSaved, unsaved };
 }
 

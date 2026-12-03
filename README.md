@@ -16,6 +16,14 @@ Booked scraper writes `href`, `image_url`, `stored_image_url`, `title`,
 `author`, `price`, `out_of_stock`, and `description`. The National Bookstore
 scraper also writes `isbn`.
 
+Apply the SQL migration in `supabase/migrations` before running either scraper.
+It targets `public."BookData"` and adds a database trigger that writes
+`price_history` atomically with inserts and price or stock changes. Each page is
+rejected before database writes if more than 10% of its products lack a title or
+valid price; isolated invalid products are skipped. A custom BookData table needs
+the equivalent trigger and unique index installed on that table. The migration
+also removes exact duplicate history events before adding the unique index.
+
 ## Requirements
 
 - Node.js 22 or newer
